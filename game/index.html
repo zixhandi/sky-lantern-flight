@@ -1,0 +1,648 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sky Lantern Flight — a dusk valley run</title>
+<style>
+  html,body{margin:0;padding:0;background:#10182e;height:100%;overflow:hidden;
+    font-family:"Segoe UI",system-ui,-apple-system,sans-serif;color:#fff}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(120% 100% at 50% 0%,#27355e 0%,#10182e 70%)}
+  #stage{width:min(100vw,160vh);aspect-ratio:1280/800;box-shadow:0 24px 80px rgba(0,0,0,.55);
+    border-radius:10px;overflow:hidden;background:#000}
+  svg{display:block;width:100%;height:100%}
+  #hint{position:fixed;left:0;right:0;bottom:6px;text-align:center;font-size:13px;
+    color:rgba(255,255,255,.55);pointer-events:none}
+</style>
+</head>
+<body>
+<div id="wrap"><div id="stage"></div></div>
+<div id="hint">Arrows / WASD fly &#160;·&#160; mouse steers &#160;·&#160; Shift/Ctrl throttle &#160;·&#160; P pause &#160;·&#160; M mute</div>
+<script>
+"use strict";
+/* Sky Lantern Flight — an original dusk-valley flight game.
+   Chase view over a coastal valley: thread eight glowing lantern rings,
+   then land on the harbour runway. One self-contained file, no network.
+   The whole scene is rendered as SVG markup by renderScene(state), so the
+   same code draws the live game and the maker's screenshots. */
+
+const W = 1280, H = 800;
+const COURSE_END = 9200;            // runway threshold z
+const RING_COUNT = 8;
+
+/* ---------- small helpers ---------- */
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (n) => Math.round(n).toString();
+function mixColor(c1, c2, t) {
+  return [0, 1, 2].map(i => Math.round(lerp(c1[i], c2[i], t)));
+}
+const rgb = (c) => `rgb(${c[0]},${c[1]},${c[2]})`;
+function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;"); }
+
+/* ---------- world: valley, river, coast, runway ---------- */
+// Deterministic heightfield: a winding valley floor between two ridges,
+// flattening into a harbour plain where the runway sits.
+function valleyCenter(z) { return Math.sin(z * 0.00045) * 260 + Math.sin(z * 0.0013) * 70; }
+function terrainHeight(x, z) {
+  const d = Math.abs(x - valleyCenter(z));
+  const ridge = Math.pow(clamp((d - 190) / 620, 0, 1), 1.6) * 430;
+  const hills = Math.sin(x * 0.011 + z * 0.004) * 14 + Math.sin(z * 0.017 - x * 0.006) * 10;
+  let h = 6 + ridge + hills * clamp(d / 300, 0.15, 1);
+  if (z > COURSE_END - 1400) {           // harbour plain + water on the left
+    const t = clamp((z - (COURSE_END - 1400)) / 900, 0, 1);
+    h = lerp(h, x < -260 ? -4 : 4, t);
+  }
+  if (z < -400) h = lerp(h, 4, clamp((-400 - z) / 600, 0, 1));
+  return h;
+}
+function terrainColor(h, slope, z) {
+  let c;
+  if (h < 1) c = [46, 110, 150];                       // harbour water
+  else if (h < 7) c = [196, 178, 128];                // sand / shore
+  else if (h < 90) c = [86, 148, 84];                  // meadow
+  else if (h < 210) c = [58, 116, 74];                 // pine slopes
+  else if (h < 330) c = [104, 102, 96];                // rock
+  else c = [232, 236, 242];                            // snow caps
+  const shade = clamp(1 - slope * 0.55, 0.62, 1.08);
+  c = c.map(v => clamp(Math.round(v * shade), 0, 255));
+  const fog = clamp((z - 900) / 5200, 0, 0.72);        // dusk haze
+  return rgb(mixColor(c, [244, 183, 140], fog));
+}
+// Lantern rings strung down the valley, alternating height and offset.
+const RINGS = [];
+for (let i = 0; i < RING_COUNT; i++) {
+  const z = 1100 + i * 950;
+  RINGS.push({
+    x: valleyCenter(z) + [0, -150, 150, -90, 120, -170, 80, 0][i],
+    y: [150, 210, 130, 240, 160, 220, 140, 120][i],
+    z, r: 74, taken: false, missed: false,
+  });
+}
+const RUNWAY = { x: 60, z0: COURSE_END, z1: COURSE_END + 1500, half: 58 };
+const CLOUDS = [];
+for (let i = 0; i < 46; i++) {
+  const z = (i * 733) % 11000 - 300;
+  CLOUDS.push({ x: valleyCenter(z) + ((i * 389) % 1500) - 750,
+    y: 330 + (i * 97) % 190, z, s: 60 + (i * 53) % 110 });
+}
+const TOWNS = [];
+for (let i = 0; i < 26; i++) {
+  const z = 500 + i * 360;
+  TOWNS.push({ x: valleyCenter(z) + ((i % 2) ? 240 : -250) + (i * 37) % 60, z });
+}
+
+/* ---------- game state ---------- */
+function newGame() {
+  RINGS.forEach(r => { r.taken = false; r.missed = false; });
+  return {
+    mode: "title",            // title | flying | paused | landed | crashed
+    t: 0, time: 0, score: 0, rings: 0, message: "", messageT: 0,
+    plane: { x: valleyCenter(0), y: 170, z: -200, heading: 0, pitch: 0,
+             roll: 0, speed: 118, throttle: 0.62, vsi: 0 },
+    keys: {}, mouse: null, muted: false, stars: 0, landQuality: "",
+  };
+}
+let G = newGame();
+
+function nextRing() { return RINGS.find(r => !r.taken && !r.missed) || null; }
+
+/* ---------- flight model ---------- */
+function stepGame(g, dt) {
+  if (g.mode !== "flying") return;
+  const p = g.plane, k = g.keys;
+  g.time += dt; g.t += dt;
+  if (g.messageT > 0) g.messageT -= dt;
+
+  // controls: keyboard, or mouse position relative to centre
+  let rollIn = (k.ArrowRight || k.KeyD ? 1 : 0) - (k.ArrowLeft || k.KeyA ? 1 : 0);
+  let pitchIn = (k.ArrowUp || k.KeyW ? 1 : 0) - (k.ArrowDown || k.KeyS ? 1 : 0);
+  if (g.mouse && !rollIn && !pitchIn) {
+    rollIn = clamp((g.mouse.x - 0.5) * 2.4, -1, 1);
+    pitchIn = clamp((0.5 - g.mouse.y) * 2.2, -1, 1);
+    if (Math.abs(rollIn) < 0.08) rollIn = 0;
+    if (Math.abs(pitchIn) < 0.08) pitchIn = 0;
+  }
+  if (k.ShiftLeft || k.ShiftRight) p.throttle = clamp(p.throttle + dt * 0.55, 0, 1);
+  if (k.ControlLeft || k.ControlRight) p.throttle = clamp(p.throttle - dt * 0.55, 0, 1);
+
+  p.roll = lerp(p.roll, rollIn * 0.85, clamp(dt * 3.2, 0, 1));
+  p.pitch = lerp(p.pitch, pitchIn * 0.42, clamp(dt * 2.6, 0, 1));
+  p.heading += Math.sin(p.roll) * dt * 0.72;
+  p.heading = clamp(p.heading, -0.9, 0.9);
+
+  const targetSpeed = 62 + p.throttle * 128 - Math.sin(p.pitch) * 46;
+  p.speed = lerp(p.speed, targetSpeed, clamp(dt * 0.55, 0, 1));
+  const v = p.speed * 1.55;                       // world units per second
+  const prevZ = p.z;
+  p.x += Math.sin(p.heading) * v * dt;
+  p.z += Math.cos(p.heading) * v * dt;
+  const climb = Math.sin(p.pitch) * v - (p.speed < 78 ? (78 - p.speed) * 0.9 : 0);
+  p.vsi = lerp(p.vsi, climb, clamp(dt * 2, 0, 1));
+  p.y += climb * dt;
+  p.y = Math.min(p.y, 620);
+
+  // rings: judged as the plane crosses the ring plane
+  for (const r of RINGS) {
+    if (r.taken || r.missed) continue;
+    if (prevZ < r.z && p.z >= r.z) {
+      const d = Math.hypot(p.x - r.x, p.y - r.y);
+      if (d < r.r) {
+        r.taken = true; g.rings++;
+        const centre = d < r.r * 0.38;
+        g.score += centre ? 250 : 150;
+        g.message = centre ? "Dead centre! +250" : "Through the ring! +150";
+        beep(centre ? 1180 : 880, 0.14);
+      } else {
+        r.missed = true;
+        g.message = "Ring missed";
+        beep(240, 0.18);
+      }
+      g.messageT = 2.2;
+    }
+  }
+
+  // ground contact: runway landing or crash
+  const ground = terrainHeight(p.x, p.z);
+  const onRunway = Math.abs(p.x - RUNWAY.x) < RUNWAY.half + 16 &&
+                   p.z > RUNWAY.z0 && p.z < RUNWAY.z1;
+  if (p.y <= ground + 5) {
+    if (onRunway && p.speed < 140 && Math.abs(p.roll) < 0.35 && p.vsi > -26) {
+      g.mode = "landed";
+      const soft = p.vsi > -10 && p.speed < 105;
+      g.landQuality = soft ? "Greased it on — a lantern-smooth touchdown."
+                            : "Down safe, with a bounce for luck.";
+      g.score += soft ? 600 : 350;
+      g.score += Math.max(0, 900 - Math.round(g.time) * 4);
+      g.stars = g.rings >= 7 && soft ? 3 : g.rings >= 5 ? 2 : 1;
+      beep(660, 0.2); setTimeout(() => beep(990, 0.28), 160);
+    } else {
+      g.mode = "crashed";
+      g.landQuality = onRunway
+        ? "Too fast or too steep for the strip. Ease the throttle off earlier."
+        : "Into the hillside. Watch the altimeter and give the ridges room.";
+      g.stars = g.rings >= 6 ? 1 : 0;
+      beep(160, 0.4);
+    }
+  }
+  if (p.z > RUNWAY.z1 + 1600 && g.mode === "flying") {
+    g.mode = "crashed";
+    g.landQuality = "You sailed past the harbour into the dusk. Turn back sooner.";
+  }
+}
+/* ---------- projection: chase camera behind the plane ---------- */
+function makeCamera(g) {
+  const p = g.plane;
+  return { x: p.x - Math.sin(p.heading) * 46, y: p.y + 17,
+           z: p.z - Math.cos(p.heading) * 46, heading: p.heading,
+           pitch: p.pitch * 0.55, roll: p.roll * 0.35 };
+}
+function project(cam, x, y, z) {
+  let dx = x - cam.x, dy = y - cam.y, dz = z - cam.z;
+  const ch = Math.cos(-cam.heading), sh = Math.sin(-cam.heading);
+  let rx = dx * ch - dz * sh, rz = dx * sh + dz * ch;
+  const cp = Math.cos(-cam.pitch), sp = Math.sin(-cam.pitch);
+  let ry = dy * cp - rz * sp; rz = dy * sp + rz * cp;
+  if (rz < 8) return null;
+  const f = 760;
+  let sx = W / 2 + (rx / rz) * f, sy = H * 0.46 - (ry / rz) * f;
+  const cr = Math.cos(-cam.roll), sr = Math.sin(-cam.roll);
+  const ox = sx - W / 2, oy = sy - H * 0.46;
+  sx = W / 2 + ox * cr - oy * sr; sy = H * 0.46 + ox * sr + oy * cr;
+  return { x: sx, y: sy, z: rz, s: f / rz };
+}
+const pt = (q) => `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
+
+/* ---------- scene pieces ---------- */
+function skySvg(g) {
+  const p = g.plane;
+  const sunX = W * 0.72 - p.heading * 300, sunY = 150 + p.pitch * 120;
+  let s = `<defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b3a6e"/><stop offset="0.42" stop-color="#7a5a8e"/>
+      <stop offset="0.72" stop-color="#e8836b"/><stop offset="1" stop-color="#f7c489"/>
+    </linearGradient>
+    <radialGradient id="sun" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#fff3c4"/><stop offset="0.35" stop-color="#ffd98a"/>
+      <stop offset="1" stop-color="#ffb36b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1d2a44" stop-opacity="0.94"/>
+      <stop offset="1" stop-color="#0c1424" stop-opacity="0.97"/>
+    </linearGradient>
+    <linearGradient id="fuse" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffe9c9"/><stop offset="0.55" stop-color="#f4a259"/>
+      <stop offset="1" stop-color="#c65d3b"/>
+    </linearGradient>
+  </defs>
+  <rect width="${W}" height="${H}" fill="url(#sky)"/>
+  <circle cx="${sunX}" cy="${sunY}" r="190" fill="url(#sun)"/>
+  <circle cx="${sunX}" cy="${sunY}" r="42" fill="#fff0bc"/>`;
+  // early stars up top
+  for (let i = 0; i < 40; i++) {
+    const x = (i * 331) % W, y = (i * 97) % 190;
+    s += `<circle cx="${x}" cy="${y}" r="${1 + (i % 3) * 0.6}" fill="#ffffff" opacity="${0.25 + (i % 5) * 0.1}"/>`;
+  }
+  return s;
+}
+
+function terrainSvg(g, cam) {
+  const p = g.plane;
+  const rows = 26, cols = 22, rowStep = 190, colStep = 150;
+  const zStart = Math.floor((p.z - 120) / rowStep) * rowStep;
+  const grid = [];
+  for (let r = 0; r <= rows; r++) {
+    const z = zStart + r * rowStep * (1 + r * 0.055);
+    const row = [];
+    for (let c = 0; c <= cols; c++) {
+      const x = valleyCenter(z) + (c - cols / 2) * colStep * (1 + r * 0.04);
+      const h = terrainHeight(x, z);
+      row.push({ x, z, h, q: project(cam, x, h, z) });
+    }
+    grid.push(row);
+  }
+  let s = "";
+  for (let r = rows - 1; r >= 0; r--) {
+    for (let c = 0; c < cols; c++) {
+      const a = grid[r][c], b = grid[r][c + 1], d = grid[r + 1][c + 1], e = grid[r + 1][c];
+      if (!a.q || !b.q || !d.q || !e.q) continue;
+      const qs = [a.q, b.q, d.q, e.q];
+      if (qs.some(q => q.x < -700 || q.x > W + 700 || q.y < -500 || q.y > H + 500)) continue;
+      const h = (a.h + b.h + d.h + e.h) / 4;
+      const slope = Math.abs(b.h - a.h) / colStep + Math.abs(e.h - a.h) / rowStep;
+      // river ribbon along the valley floor
+      const river = Math.abs((a.x + b.x) / 2 - valleyCenter(a.z)) < 55 && h < 40 && a.z < COURSE_END - 900;
+      const fill = river ? rgb(mixColor([64, 140, 178], [244, 183, 140],
+        clamp((a.z - p.z - 900) / 5200, 0, 0.6))) : terrainColor(h, slope, a.z - p.z);
+      s += `<polygon points="${pt(a.q)} ${pt(b.q)} ${pt(d.q)} ${pt(e.q)}" fill="${fill}" stroke="${fill}" stroke-width="1"/>`;
+    }
+  }
+  // village lanterns twinkling on the valley floor
+  for (const t of TOWNS) {
+    if (t.z < p.z - 100 || t.z > p.z + 4200) continue;
+    const q = project(cam, t.x, terrainHeight(t.x, t.z) + 6, t.z);
+    if (!q) continue;
+    const r = clamp(3.2 * q.s, 1, 5);
+    s += `<circle cx="${q.x}" cy="${q.y}" r="${r * 2.4}" fill="#ffca7a" opacity="0.28"/>` +
+         `<circle cx="${q.x}" cy="${q.y}" r="${r}" fill="#ffe3a3"/>`;
+  }
+  return s;
+}
+
+function runwaySvg(g, cam) {
+  const p = g.plane;
+  if (RUNWAY.z1 < p.z - 200 || RUNWAY.z0 > p.z + 6500) return "";
+  const corners = [
+    [RUNWAY.x - RUNWAY.half, RUNWAY.z0], [RUNWAY.x + RUNWAY.half, RUNWAY.z0],
+    [RUNWAY.x + RUNWAY.half, RUNWAY.z1], [RUNWAY.x - RUNWAY.half, RUNWAY.z1],
+  ].map(([x, z]) => project(cam, x, 5, z));
+  if (corners.some(q => !q)) return "";
+  let s = `<polygon points="${corners.map(pt).join(" ")}" fill="#333a45" stroke="#e8e4d8" stroke-width="2"/>`;
+  // centreline dashes + threshold bars
+  for (let i = 0; i < 12; i++) {
+    const z = RUNWAY.z0 + 90 + i * 118;
+    const a = project(cam, RUNWAY.x, 6, z), b = project(cam, RUNWAY.x, 6, z + 58);
+    if (a && b) s += `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="#f5f1e0" stroke-width="${clamp(5 * a.s, 1, 7)}"/>`;
+  }
+  for (let i = -2; i <= 2; i++) {
+    const a = project(cam, RUNWAY.x + i * 17, 6, RUNWAY.z0 + 26);
+    const b = project(cam, RUNWAY.x + i * 17, 6, RUNWAY.z0 + 96);
+    if (a && b) s += `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="#ffffff" stroke-width="${clamp(6 * a.s, 1, 8)}"/>`;
+  }
+  // edge + approach lights, blinking in sequence
+  for (let i = 0; i <= 10; i++) {
+    const z = RUNWAY.z0 + i * 150;
+    for (const side of [-1, 1]) {
+      const q = project(cam, RUNWAY.x + side * (RUNWAY.half + 7), 7, z);
+      if (q) s += `<circle cx="${q.x}" cy="${q.y}" r="${clamp(3.4 * q.s, 1, 5)}" fill="#ffd98a"/>`;
+    }
+  }
+  for (let i = 1; i <= 5; i++) {
+    const q = project(cam, RUNWAY.x, 8, RUNWAY.z0 - i * 130);
+    if (!q) continue;
+    const on = Math.floor(g.t * 2.4 - i) % 5 === 0;
+    s += `<circle cx="${q.x}" cy="${q.y}" r="${clamp(4.4 * q.s, 1.2, 6)}" fill="${on ? "#ffffff" : "#ffb36b"}" opacity="${on ? 1 : 0.55}"/>`;
+  }
+  const label = project(cam, RUNWAY.x, 46, RUNWAY.z0);
+  if (label && RUNWAY.z0 - p.z < 3800)
+    s += `<text x="${label.x}" y="${label.y}" text-anchor="middle" font-size="21" font-weight="700" fill="#ffffff" stroke="#22304d" stroke-width="3" paint-order="stroke">HARBOUR RUNWAY</text>`;
+  return s;
+}
+
+function ringsSvg(g, cam) {
+  const p = g.plane, next = nextRing();
+  let s = "";
+  const sorted = [...RINGS].sort((a, b) => b.z - a.z);
+  for (const r of sorted) {
+    if (r.z < p.z - 60 || r.z > p.z + 5600) continue;
+    const q = project(cam, r.x, r.y, r.z);
+    if (!q) continue;
+    const rad = r.r * q.s;
+    const isNext = r === next;
+    const col = r.taken ? "#7ee2a0" : r.missed ? "#8a93a6" : isNext ? "#ffd166" : "#ff9e6b";
+    const pulse = isNext ? 1 + Math.sin(g.t * 5) * 0.045 : 1;
+    s += `<circle cx="${q.x}" cy="${q.y}" r="${rad * pulse}" fill="none" stroke="${col}" stroke-width="${clamp(rad * 0.16, 2.5, 15)}" opacity="0.3"/>`;
+    s += `<circle cx="${q.x}" cy="${q.y}" r="${rad * pulse}" fill="none" stroke="${col}" stroke-width="${clamp(rad * 0.075, 1.6, 8)}"/>`;
+    // lantern bulbs around the hoop
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2 + g.t * (isNext ? 0.7 : 0.15);
+      const bx = q.x + Math.cos(a) * rad * pulse, by = q.y + Math.sin(a) * rad * pulse;
+      s += `<circle cx="${bx}" cy="${by}" r="${clamp(rad * 0.07, 1.4, 6.5)}" fill="#fff3c4"/>`;
+    }
+    if (isNext && rad > 16)
+      s += `<text x="${q.x}" y="${q.y - rad - 12}" text-anchor="middle" font-size="19" font-weight="700" fill="#ffe9b0" stroke="#22304d" stroke-width="3" paint-order="stroke">${fmt(r.z - p.z)} m</text>`;
+  }
+  return s;
+}
+
+function cloudsSvg(g, cam) {
+  const p = g.plane;
+  let s = "";
+  const sorted = [...CLOUDS].sort((a, b) => b.z - a.z);
+  for (const c of sorted) {
+    if (c.z < p.z - 200 || c.z > p.z + 6000) continue;
+    const q = project(cam, c.x, c.y, c.z);
+    if (!q) continue;
+    const r = c.s * q.s;
+    if (r < 6) continue;
+    s += `<g fill="#fde8dd" opacity="0.82">` +
+      `<ellipse cx="${q.x}" cy="${q.y}" rx="${r}" ry="${r * 0.34}"/>` +
+      `<ellipse cx="${q.x - r * 0.45}" cy="${q.y + r * 0.1}" rx="${r * 0.62}" ry="${r * 0.27}"/>` +
+      `<ellipse cx="${q.x + r * 0.48}" cy="${q.y + r * 0.08}" rx="${r * 0.66}" ry="${r * 0.29}"/>` +
+      `<ellipse cx="${q.x}" cy="${q.y - r * 0.2}" rx="${r * 0.55}" ry="${r * 0.3}"/></g>`;
+  }
+  return s;
+}
+
+/* The aircraft, seen from behind-above: an original lantern-wing tourer. */
+function planeSvg(g) {
+  const p = g.plane;
+  const cx = W / 2, cy = H * 0.585 - p.pitch * 60;
+  const rollDeg = p.roll * 52, bob = Math.sin(g.t * 2.1) * 3;
+  const prop = 0.35 + p.throttle * 0.5;
+  return `<g transform="translate(${cx} ${cy + bob}) rotate(${rollDeg}) scale(0.84)">
+    <ellipse cx="0" cy="58" rx="120" ry="14" fill="#000000" opacity="0.18"/>
+    <!-- tail -->
+    <path d="M-14 34 L-64 58 L-58 70 L-8 52 Z" fill="#a34a2e"/>
+    <path d="M14 34 L64 58 L58 70 L8 52 Z" fill="#b35434"/>
+    <path d="M-7 30 L0 -2 L9 30 L4 46 L-4 46 Z" fill="#c65d3b"/>
+    <circle cx="0" cy="2" r="6" fill="#ffd166"/>
+    <!-- wings with lantern tips -->
+    <path d="M-16 6 L-196 44 L-204 62 L-20 34 Z" fill="#e07a45"/>
+    <path d="M16 6 L196 44 L204 62 L20 34 Z" fill="#eda05c"/>
+    <path d="M-196 44 L-150 36 L-148 50 L-204 62 Z" fill="#fff3c4"/>
+    <path d="M196 44 L150 36 L148 50 L204 62 Z" fill="#fff3c4"/>
+    <circle cx="-202" cy="56" r="17" fill="#ffca7a" opacity="0.35"/>
+    <circle cx="202" cy="56" r="17" fill="#ffca7a" opacity="0.35"/>
+    <circle cx="-202" cy="56" r="7" fill="#ffe9b0"/>
+    <circle cx="202" cy="56" r="7" fill="#ffe9b0"/>
+    <!-- fuselage -->
+    <path d="M0 -88 C26 -70 34 -30 30 12 C27 44 14 62 0 66 C-14 62 -27 44 -30 12 C-34 -30 -26 -70 0 -88 Z" fill="url(#fuse)"/>
+    <path d="M0 -88 C10 -78 16 -58 17 -34 L-17 -34 C-16 -58 -10 -78 0 -88 Z" fill="#8a4a6e" opacity="0.55"/>
+    <!-- canopy -->
+    <ellipse cx="0" cy="-16" rx="17" ry="30" fill="#20344f"/>
+    <ellipse cx="-5" cy="-26" rx="7" ry="16" fill="#9fd4e8" opacity="0.85"/>
+    <circle cx="0" cy="-6" r="7" fill="#f2c49b"/>
+    <path d="M-8 -12 a8 8 0 0 1 16 0 Z" fill="#7a4a2e"/>
+    <!-- stripe + spinner + prop blur -->
+    <path d="M-29 22 Q0 32 29 22 L28 34 Q0 44 -28 34 Z" fill="#7a3b5e"/>
+    <ellipse cx="0" cy="-92" rx="52" ry="9" fill="#ffffff" opacity="${prop * 0.35}"/>
+    <circle cx="0" cy="-90" r="8" fill="#5e2f4e"/>
+  </g>`;
+}
+/* ---------- instruments & HUD ---------- */
+function gauge(cx, cy, r, frac, label, value, col) {
+  const a0 = Math.PI * 0.75, a1 = Math.PI * 2.25;
+  const a = a0 + clamp(frac, 0, 1) * (a1 - a0);
+  let ticks = "";
+  for (let i = 0; i <= 10; i++) {
+    const ta = a0 + (i / 10) * (a1 - a0);
+    const r1 = r - (i % 5 === 0 ? 11 : 7);
+    ticks += `<line x1="${cx + Math.cos(ta) * r1}" y1="${cy + Math.sin(ta) * r1}" x2="${cx + Math.cos(ta) * (r - 3)}" y2="${cy + Math.sin(ta) * (r - 3)}" stroke="#cfe3ff" stroke-width="${i % 5 === 0 ? 2.4 : 1.2}"/>`;
+  }
+  return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="#0a1220" stroke="#5b7ba8" stroke-width="2.5"/>
+    <circle cx="${cx}" cy="${cy}" r="${r - 4}" fill="none" stroke="${col}" stroke-width="1.4" opacity="0.65"/>
+    ${ticks}
+    <line x1="${cx}" y1="${cy}" x2="${cx + Math.cos(a) * (r - 13)}" y2="${cy + Math.sin(a) * (r - 13)}" stroke="${col}" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="${cx}" cy="${cy}" r="5" fill="#e8f2ff"/>
+    <text x="${cx}" y="${cy + r * 0.52}" text-anchor="middle" font-size="15" font-weight="700" fill="#ffffff">${esc(value)}</text>
+    <text x="${cx}" y="${cy + r + 17}" text-anchor="middle" font-size="12" letter-spacing="2" fill="#9fc0e8">${label}</text>`;
+}
+function horizonGauge(cx, cy, r, g) {
+  const p = g.plane, pitchPx = clamp(p.pitch * 46, -r + 8, r - 8);
+  const id = "hor" + cx;
+  return `<defs><clipPath id="${id}"><circle cx="${cx}" cy="${cy}" r="${r - 3}"/></clipPath></defs>
+    <circle cx="${cx}" cy="${cy}" r="${r}" fill="#0a1220" stroke="#5b7ba8" stroke-width="2.5"/>
+    <g clip-path="url(#${id})">
+      <g transform="translate(${cx} ${cy}) rotate(${-p.roll * 52}) translate(0 ${pitchPx})">
+        <rect x="${-r * 1.6}" y="${-r * 1.6}" width="${r * 3.2}" height="${r * 1.6}" fill="#3d7ab8"/>
+        <rect x="${-r * 1.6}" y="0" width="${r * 3.2}" height="${r * 1.6}" fill="#8a5a33"/>
+        <line x1="${-r * 1.6}" y1="0" x2="${r * 1.6}" y2="0" stroke="#ffffff" stroke-width="2.4"/>
+      </g>
+    </g>
+    <path d="M${cx - 26} ${cy} L${cx - 8} ${cy} L${cx} ${cy + 7} L${cx + 8} ${cy} L${cx + 26} ${cy}" fill="none" stroke="#ffd166" stroke-width="3.4" stroke-linecap="round"/>
+    <text x="${cx}" y="${cy + r + 17}" text-anchor="middle" font-size="12" letter-spacing="2" fill="#9fc0e8">ATTITUDE</text>`;
+}
+function headingTape(g) {
+  const p = g.plane;
+  const hdg = ((Math.round(p.heading * 180 / Math.PI) % 360) + 360) % 360;
+  const cx = W / 2, y = 44;
+  let s = `<rect x="${cx - 230}" y="${y - 24}" width="460" height="48" rx="10" fill="#0c1424" opacity="0.72" stroke="#5b7ba8"/>`;
+  for (let d = -60; d <= 60; d += 10) {
+    const val = ((hdg + d) % 360 + 360) % 360;
+    const x = cx + d * 3.6;
+    const label = val === 0 ? "N" : val === 90 ? "E" : val === 180 ? "S" : val === 270 ? "W" : fmt(val / 10);
+    s += `<line x1="${x}" y1="${y + 12}" x2="${x}" y2="${y + 20}" stroke="#cfe3ff" stroke-width="2"/>` +
+         `<text x="${x}" y="${y + 4}" text-anchor="middle" font-size="16" font-weight="700" fill="${val % 90 === 0 ? "#ffd166" : "#e8f2ff"}">${label}</text>`;
+  }
+  s += `<path d="M${cx - 9} ${y - 24} L${cx + 9} ${y - 24} L${cx} ${y - 12} Z" fill="#ffd166"/>` +
+       `<text x="${cx}" y="${y + 44}" text-anchor="middle" font-size="15" font-weight="700" fill="#ffffff">HDG ${String(hdg).padStart(3, "0")}°</text>`;
+  return s;
+}
+function hudSvg(g) {
+  const p = g.plane;
+  const altFt = Math.max(0, Math.round((p.y - terrainHeight(p.x, p.z)) * 3.2));
+  const spdKt = Math.round(p.speed * 1.15);
+  const next = nextRing();
+  const target = next ? `Ring ${g.rings + RINGS.filter(r => r.missed).length + 1} of ${RING_COUNT} · ${fmt(next.z - p.z)} m`
+                      : `Land on the harbour runway · ${fmt(Math.max(0, RUNWAY.z0 - p.z))} m`;
+  let s = headingTape(g);
+  // top-left: score card
+  s += `<g><rect x="22" y="20" width="252" height="104" rx="12" fill="#0c1424" opacity="0.72" stroke="#5b7ba8"/>
+    <text x="40" y="52" font-size="15" letter-spacing="2" fill="#9fc0e8">SCORE</text>
+    <text x="40" y="90" font-size="36" font-weight="800" fill="#ffffff">${fmt(g.score)}</text>
+    <text x="150" y="52" font-size="15" letter-spacing="2" fill="#9fc0e8">RINGS</text>
+    <text x="150" y="90" font-size="36" font-weight="800" fill="#ffd166">${g.rings}/${RING_COUNT}</text>
+    <text x="40" y="114" font-size="14" fill="#cfe3ff">${esc(target)}</text></g>`;
+  // top-right: time + throttle
+  const mm = Math.floor(g.time / 60), ss = String(Math.floor(g.time % 60)).padStart(2, "0");
+  s += `<g><rect x="${W - 274}" y="20" width="252" height="104" rx="12" fill="#0c1424" opacity="0.72" stroke="#5b7ba8"/>
+    <text x="${W - 256}" y="52" font-size="15" letter-spacing="2" fill="#9fc0e8">TIME</text>
+    <text x="${W - 256}" y="90" font-size="36" font-weight="800" fill="#ffffff">${mm}:${ss}</text>
+    <text x="${W - 150}" y="52" font-size="15" letter-spacing="2" fill="#9fc0e8">THROTTLE</text>
+    <rect x="${W - 150}" y="66" width="104" height="16" rx="8" fill="#22304d"/>
+    <rect x="${W - 150}" y="66" width="${104 * p.throttle}" height="16" rx="8" fill="#ffb36b"/>
+    <text x="${W - 150}" y="106" font-size="14" fill="#cfe3ff">${fmt(p.throttle * 100)}% power</text></g>`;
+  if (g.message && g.messageT > 0)
+    s += `<text x="${W / 2}" y="150" text-anchor="middle" font-size="34" font-weight="800" fill="#ffe9b0" stroke="#22304d" stroke-width="5" paint-order="stroke">${esc(g.message)}</text>`;
+  if (p.speed < 80 && g.mode === "flying")
+    s += `<text x="${W / 2}" y="196" text-anchor="middle" font-size="24" font-weight="800" fill="#ff8a7a" stroke="#22304d" stroke-width="4" paint-order="stroke">STALL — nose down or add power</text>`;
+  // instrument panel
+  const py = H - 148;
+  s += `<rect x="0" y="${py}" width="${W}" height="148" fill="url(#glass)"/>
+        <rect x="0" y="${py}" width="${W}" height="3" fill="#ffb36b" opacity="0.8"/>`;
+  s += gauge(150, py + 62, 52, spdKt / 240, "SPEED KT", fmt(spdKt), "#7ee2a0");
+  s += horizonGauge(330, py + 62, 52, g);
+  s += gauge(W - 330, py + 62, 52, altFt / 2000, "ALTITUDE FT", fmt(altFt), "#ffd166");
+  s += gauge(W - 150, py + 62, 52, clamp(0.5 + p.vsi / 90, 0, 1), "CLIMB FPM",
+             (p.vsi >= 0 ? "+" : "") + fmt(p.vsi * 18), "#9fd4e8");
+  // centre strip: next-target arrow + readouts
+  const aim = next || { x: RUNWAY.x, y: 30, z: RUNWAY.z0 };
+  const bearing = Math.atan2(aim.x - p.x, aim.z - p.z) - p.heading;
+  const ax = W / 2 + clamp(Math.sin(bearing), -1, 1) * 150;
+  s += `<text x="${W / 2}" y="${py + 34}" text-anchor="middle" font-size="15" letter-spacing="3" fill="#9fc0e8">${next ? "NEXT RING" : "RUNWAY"}</text>
+    <path d="M${ax - 13} ${py + 62} L${ax + 13} ${py + 62} L${ax} ${py + 42} Z" fill="#ffd166"/>
+    <line x1="${W / 2 - 170}" y1="${py + 62}" x2="${W / 2 + 170}" y2="${py + 62}" stroke="#3d5a80" stroke-width="2"/>
+    <text x="${W / 2}" y="${py + 102}" text-anchor="middle" font-size="21" font-weight="700" fill="#ffffff">ALT ${fmt(altFt)} ft · SPD ${fmt(spdKt)} kt · ${fmt(Math.max(0, aim.z - p.z))} m to go</text>
+    <text x="${W / 2}" y="${py + 130}" text-anchor="middle" font-size="14" fill="#9fc0e8">Arrows/WASD fly · mouse steers · Shift/Ctrl throttle · P pause</text>`;
+  return s;
+}
+
+/* ---------- screens ---------- */
+function titleSvg(g) {
+  return `<rect width="${W}" height="${H}" fill="#10182e" opacity="0.34"/>
+  <g text-anchor="middle">
+    <text x="${W / 2}" y="150" font-size="86" font-weight="900" fill="#ffffff" stroke="#22304d" stroke-width="7" paint-order="stroke">SKY LANTERN</text>
+    <text x="${W / 2}" y="238" font-size="86" font-weight="900" fill="#ffd166" stroke="#22304d" stroke-width="7" paint-order="stroke">FLIGHT</text>
+    <text x="${W / 2}" y="288" font-size="25" fill="#ffe9d6" stroke="#22304d" stroke-width="4" paint-order="stroke">Thread eight lantern rings down the dusk valley, then land at the harbour.</text>
+    <rect x="${W / 2 - 330}" y="326" width="660" height="196" rx="18" fill="#0c1424" opacity="0.82" stroke="#5b7ba8" stroke-width="2"/>
+    <text x="${W / 2}" y="372" font-size="23" fill="#e8f2ff">↑ ↓ pitch &#160;·&#160; ← → bank &#160;·&#160; or steer with the mouse</text>
+    <text x="${W / 2}" y="414" font-size="23" fill="#e8f2ff">Shift / Ctrl throttle &#160;·&#160; watch speed, altitude, heading</text>
+    <text x="${W / 2}" y="456" font-size="23" fill="#ffd166">Centre hits score 250 · a soft landing scores 600</text>
+    <text x="${W / 2}" y="496" font-size="20" fill="#9fc0e8">Slow down before the runway — under 150 kt, gentle sink.</text>
+    <rect x="${W / 2 - 170}" y="548" width="340" height="66" rx="33" fill="#e07a45" stroke="#ffd166" stroke-width="3"/>
+    <text x="${W / 2}" y="592" font-size="30" font-weight="800" fill="#ffffff">▶ &#160;TAKE OFF</text>
+    <text x="${W / 2}" y="652" font-size="18" fill="#ffe9d6">Press Enter or click to fly</text>
+  </g>`;
+}
+function finishSvg(g) {
+  const won = g.mode === "landed";
+  const stars = [0, 1, 2].map(i =>
+    `<text x="${W / 2 + (i - 1) * 92}" y="300" text-anchor="middle" font-size="76" fill="${i < g.stars ? "#ffd166" : "#43536e"}">★</text>`).join("");
+  const mm = Math.floor(g.time / 60), ss = String(Math.floor(g.time % 60)).padStart(2, "0");
+  return `<rect width="${W}" height="${H}" fill="#10182e" opacity="0.42"/>
+  <g text-anchor="middle">
+    <text x="${W / 2}" y="196" font-size="72" font-weight="900" fill="${won ? "#7ee2a0" : "#ff8a7a"}" stroke="#22304d" stroke-width="6" paint-order="stroke">${won ? "LANDED!" : "DOWN IN THE VALLEY"}</text>
+    ${stars}
+    <rect x="${W / 2 - 320}" y="336" width="640" height="208" rx="18" fill="#0c1424" opacity="0.86" stroke="#5b7ba8" stroke-width="2"/>
+    <text x="${W / 2}" y="388" font-size="24" fill="#e8f2ff">${esc(g.landQuality)}</text>
+    <text x="${W / 2}" y="446" font-size="30" font-weight="800" fill="#ffffff">Score ${fmt(g.score)} &#160;·&#160; Rings ${g.rings}/${RING_COUNT} &#160;·&#160; Time ${mm}:${ss}</text>
+    <text x="${W / 2}" y="492" font-size="21" fill="#9fc0e8">${won ? "The harbour lanterns are lit. Fine flying, pilot." : "The valley keeps its secrets — one more run?"}</text>
+    <rect x="${W / 2 - 170}" y="572" width="340" height="66" rx="33" fill="#e07a45" stroke="#ffd166" stroke-width="3"/>
+    <text x="${W / 2}" y="616" font-size="30" font-weight="800" fill="#ffffff">↻ &#160;FLY AGAIN</text>
+    <text x="${W / 2}" y="676" font-size="18" fill="#ffe9d6">Press Enter or click</text>
+  </g>`;
+}
+function pausedSvg() {
+  return `<rect width="${W}" height="${H}" fill="#10182e" opacity="0.45"/>
+  <text x="${W / 2}" y="${H / 2}" text-anchor="middle" font-size="64" font-weight="900" fill="#ffffff">PAUSED</text>
+  <text x="${W / 2}" y="${H / 2 + 52}" text-anchor="middle" font-size="22" fill="#cfe3ff">Press P to keep flying</text>`;
+}
+
+function renderScene(g) {
+  const cam = makeCamera(g);
+  let s = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="Segoe UI, system-ui, sans-serif">`;
+  s += skySvg(g) + terrainSvg(g, cam) + runwaySvg(g, cam) + ringsSvg(g, cam) +
+       cloudsSvg(g, cam) + planeSvg(g) + hudSvg(g);
+  if (g.mode === "title") s += titleSvg(g);
+  else if (g.mode === "landed" || g.mode === "crashed") s += finishSvg(g);
+  else if (g.mode === "paused") s += pausedSvg();
+  return s + "</svg>";
+}
+
+/* ---------- sound (WebAudio blips, no files) ---------- */
+let audioCtx = null;
+function beep(freq, dur) {
+  if (G.muted || typeof window === "undefined" || !window.AudioContext) return;
+  try {
+    audioCtx = audioCtx || new window.AudioContext();
+    const o = audioCtx.createOscillator(), gn = audioCtx.createGain();
+    o.type = "sine"; o.frequency.value = freq;
+    gn.gain.setValueAtTime(0.12, audioCtx.currentTime);
+    gn.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(gn).connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) { /* sound is optional */ }
+}
+
+/* ---------- browser wiring ---------- */
+function startFlight() {
+  const keepMuted = G.muted;
+  G = newGame(); G.muted = keepMuted; G.mode = "flying";
+  beep(520, 0.12);
+}
+/* Deterministic poses for the maker's screenshots (#shot-*). */
+function applyShot(name) {
+  G = newGame(); G.t = 12.4;
+  const p = G.plane;
+  if (name === "shot-title") { G.mode = "title"; p.z = 300; p.y = 190; }
+  if (name === "shot-ring") {
+    G.mode = "flying"; G.score = 650; G.rings = 3; G.time = 74;
+    RINGS[0].taken = RINGS[1].taken = RINGS[2].taken = true;
+    const r = RINGS[3];
+    p.x = r.x - 40; p.y = r.y + 8; p.z = r.z - 430;
+    p.heading = 0.06; p.roll = 0.28; p.pitch = 0.08; p.speed = 132; p.throttle = 0.7; p.vsi = 14;
+    G.message = "Through the ring! +150"; G.messageT = 2;
+  }
+  if (name === "shot-runway") {
+    G.mode = "flying"; G.score = 1750; G.rings = 7; G.time = 168;
+    RINGS.forEach((r, i) => { if (i < 7) r.taken = true; else r.missed = true; });
+    p.x = RUNWAY.x + 170; p.y = 112; p.z = RUNWAY.z0 - 880;
+    p.heading = -0.14; p.roll = -0.16; p.pitch = -0.12; p.speed = 104; p.throttle = 0.34; p.vsi = -12;
+  }
+  if (name === "shot-finish") {
+    G.mode = "landed"; G.score = 2640; G.rings = 8; G.time = 196; G.stars = 3;
+    RINGS.forEach(r => { r.taken = true; });
+    G.landQuality = "Greased it on — a lantern-smooth touchdown.";
+    p.x = RUNWAY.x; p.y = 14; p.z = RUNWAY.z0 + 520;
+    p.heading = 0; p.roll = 0; p.pitch = 0.02; p.speed = 58; p.throttle = 0.1; p.vsi = 0;
+  }
+}
+if (typeof document !== "undefined") {
+  const stage = document.getElementById("stage");
+  const hash = (location.hash || "").replace("#", "");
+  if (hash.startsWith("shot-")) applyShot(hash);
+  const draw = () => { stage.innerHTML = renderScene(G); };
+  draw();
+  let last = performance.now();
+  const loop = (now) => {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (!hash.startsWith("shot-")) { stepGame(G, dt); draw(); }
+    requestAnimationFrame(loop);
+  };
+  requestAnimationFrame(loop);
+  addEventListener("keydown", (e) => {
+    G.keys[e.code] = true;
+    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) e.preventDefault();
+    if (e.code === "Enter" && G.mode !== "flying" && G.mode !== "paused") startFlight();
+    if (e.code === "KeyP" && (G.mode === "flying" || G.mode === "paused"))
+      G.mode = G.mode === "flying" ? "paused" : "flying";
+    if (e.code === "KeyM") G.muted = !G.muted;
+  });
+  addEventListener("keyup", (e) => { G.keys[e.code] = false; });
+  stage.addEventListener("pointermove", (e) => {
+    const r = stage.getBoundingClientRect();
+    G.mouse = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+  });
+  stage.addEventListener("pointerleave", () => { G.mouse = null; });
+  stage.addEventListener("click", () => {
+    if (G.mode === "title" || G.mode === "landed" || G.mode === "crashed") startFlight();
+  });
+}
+/* Exposed for the maker's offline logic test and screenshot renders. */
+globalThis.__skyLantern = { newGame, stepGame, renderScene, applyShot,
+  get G() { return G; }, set G(v) { G = v; }, RINGS, RUNWAY, terrainHeight };
+</script>
+</body>
+</html>
